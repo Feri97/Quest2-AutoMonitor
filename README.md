@@ -37,19 +37,21 @@ The installer copies the script into your local application data folder, compile
 
 After installation, connect to Virtual Desktop. The display switch can take a few seconds.
 
-## Optional game close on disconnect
+## Optional immediate session close
 
-Disconnect Virtual Desktop first. To enable this feature, install with:
+Disconnect Virtual Desktop. Run the downloaded v5 file from Windows PowerShell:
 
 ```powershell
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File ".\Quest2-AutoMonitor.ps1" -CloseGameOnDisconnect
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File ".\Quest2-AutoMonitor.ps1" -CloseSessionApps
 ```
 
-Reinstall without the switch to disable game closing. Installation starts the scheduled task.
+This opt-in replaces the v4 game filter. Reinstall without the switch to disable it. Installation starts the scheduled task.
 
-While the virtual monitor is active, the worker samples the foreground window once per second. It considers only a fullscreen main window on the sole virtual display and requires a matching executable path in Windows GameConfigStore. This is a heuristic. Unregistered or windowed games can be missed, and Windows can classify other applications as games.
+**Save your work first. Even a brief loss of the virtual display triggers close requests.** While connected the script checks the active display paths about every 100 ms. When the virtual path disappears and another display is active, it immediately queues the Windows Close command (WM_SYSCOMMAND / SC_CLOSE) to visible application windows in this Windows session whose processes started between virtual display detection and detected loss. There is no grace period or game classification. This includes newly launched non-game apps. Windows from processes already running when detection began, tool windows, hidden services and shell/streaming components are excluded. A new tab or window in an existing process can stay open.
 
-If the virtual display disappears for ten seconds, the worker checks the same process, start time, executable and window before requesting a normal close once. A detected reconnect cancels the request. Switching away manually also counts. USB removal alone does nothing if Wi-Fi keeps the virtual display active. Games may prompt, ignore the request or quit without saving. Test from a game menu first. The worker never force-kills a game.
+A manual switch counts. Disconnecting USB while Wi-Fi keeps the virtual monitor active does not. Detection happens after Windows changes display paths, so the script cannot guarantee protection from a game freezing during the switch. Apps may show a prompt, ignore the request, or exit without saving. Elevated apps can reject requests. No game or application is force-killed.
+
+Test with a disposable window opened before connecting and a different application started after connecting. On disconnect only the latter should get a close request. Check monitor.log for the number of queued requests and failures.
 
 ## Status and troubleshooting
 
