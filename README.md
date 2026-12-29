@@ -37,6 +37,20 @@ The installer copies the script into your local application data folder, compile
 
 After installation, connect to Virtual Desktop. The display switch can take a few seconds.
 
+## Optional game close on disconnect
+
+Disconnect Virtual Desktop first. To enable this feature, install with:
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File ".\Quest2-AutoMonitor.ps1" -CloseGameOnDisconnect
+```
+
+Reinstall without the switch to disable game closing. Installation starts the scheduled task.
+
+While the virtual monitor is active, the worker samples the foreground window once per second. It considers only a fullscreen main window on the sole virtual display and requires a matching executable path in Windows GameConfigStore. This is a heuristic. Unregistered or windowed games can be missed, and Windows can classify other applications as games.
+
+If the virtual display disappears for ten seconds, the worker checks the same process, start time, executable and window before requesting a normal close once. A detected reconnect cancels the request. Switching away manually also counts. USB removal alone does nothing if Wi-Fi keeps the virtual display active. Games may prompt, ignore the request or quit without saving. Test from a game menu first. The worker never force-kills a game.
+
 ## Status and troubleshooting
 
 Check the log:
