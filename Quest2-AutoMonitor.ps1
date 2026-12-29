@@ -3,12 +3,13 @@ Quest 2 / Virtual Desktop: automatically select the Linux FHD (LNX0000) monitor.
 Modes: -Install (default), -Worker, -Status, -Uninstall.
 No network calls, third-party tools, driver changes, or persistent display settings.
 The task runs in the logged-in user's interactive session, at limited privileges.
-Version 3: event-driven WMI, windowless launcher, two-stage resolution selection.
+Version 4: event-driven WMI, windowless launcher, two-stage resolution selection.
 #>
 [CmdletBinding()]
 param(
     [ValidateSet('Install','Worker','Status','Uninstall')]
-    [string]$Mode = 'Install'
+    [string]$Mode = 'Install',
+    [switch]$CloseGameOnDisconnect
 )
 $ErrorActionPreference = 'Stop'
 $taskName = 'Quest2-VirtualDesktop-AutoMonitor'
@@ -18,6 +19,7 @@ $launcher = Join-Path $folder 'Quest2-AutoMonitor-Launcher.exe'
 $logFile = Join-Path $folder 'monitor.log'
 $eventSource = 'Quest2-VirtualDesktop-MonitorChange'
 $coalesceMilliseconds = 1000
+$closeFlag = Join-Path $folder 'close-game.enabled'
 
 function Write-Log([string]$Message) {
     if ((Test-Path -LiteralPath $logFile) -and (Get-Item -LiteralPath $logFile).Length -gt 524288) {
@@ -28,7 +30,7 @@ function Write-Log([string]$Message) {
 
 if ($Mode -eq 'Status') {
     Get-ScheduledTask -TaskName $taskName -TaskPath '\' -ErrorAction SilentlyContinue |
-        Select-Object TaskName, State
+        Select-Object -Property @('TaskName','State')
     if (Test-Path -LiteralPath $logFile) { Get-Content -LiteralPath $logFile -Tail 30 }
     return
 }
@@ -62,7 +64,7 @@ if ($Mode -in @('Install','Uninstall')) {
     if ($Mode -eq 'Uninstall') {
         if ($existing) { Unregister-ScheduledTask -TaskName $taskName -TaskPath '\' -Confirm:$false }
         # Remove only our known files, not unrelated contents of this folder.
-        foreach ($file in @($installed,$launcher,$logFile,($logFile + '.old'))) {
+        foreach ($file in @($installed,$launcher,$closeFlag,$logFile,($logFile + '.old'))) {
             if (Test-Path -LiteralPath $file) { Remove-Item -LiteralPath $file -Force }
         }
         if ((Test-Path -LiteralPath $folder) -and -not (Get-ChildItem -LiteralPath $folder -Force)) {
@@ -74,6 +76,11 @@ if ($Mode -in @('Install','Uninstall')) {
     New-Item -ItemType Directory -Path $folder -Force | Out-Null
     if ($PSCommandPath -ne $installed) { Copy-Item -LiteralPath $PSCommandPath -Destination $installed -Force }
     $user = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+    if ($CloseGameOnDisconnect) {
+        New-Item -Path $closeFlag -ItemType File -Force | Out-Null
+    } elseif (Test-Path -LiteralPath $closeFlag) {
+        Remove-Item -LiteralPath $closeFlag
+    }
     # Compile a tiny GUI-subsystem launcher locally using the Windows PowerShell
     # compiler. CreateNoWindow prevents Windows Terminal from opening a console.
     # The launcher waits for the worker so the scheduled task reflects its lifetime.
@@ -121,7 +128,7 @@ public static class QuestAutoMonitorLauncher {
     Register-ScheduledTask -TaskName $taskName -TaskPath '\' -Action $action -Trigger $trigger `
         -Principal $principal -Settings $settings -Description 'Switch to Quest 2 Virtual Desktop monitor on connection.' -Force | Out-Null
     Start-ScheduledTask -TaskName $taskName -TaskPath '\'
-    Write-Host 'Version 3 (event-driven, windowless) installed and start requested. Check the log after connecting Virtual Desktop.'
+    Write-Host 'Version 4 (event-driven, windowless) installed and start requested. Check the log after connecting Virtual Desktop.'
     Write-Host "Log: $logFile"
     return
 }
@@ -259,6 +266,27 @@ public static class QuestAutoMonitor {
             found=i;
         }
         return found;
+    }
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr h, out uint id);
+    [DllImport("user32.dll")] private static extern bool GetWindowRect(IntPtr h, out WindowBounds bounds);
+    [DllImport("user32.dll")] private static extern int GetSystemMetrics(int index);
+    [StructLayout(LayoutKind.Sequential)]
+    private struct WindowBounds { public int left, top, right, bottom; }
+    public static int ForegroundGameCandidate() {
+        IntPtr h=GetForegroundWindow();
+        WindowBounds b;
+        uint id;
+        if (h==IntPtr.Zero || !GetWindowRect(h,out b) ||
+            b.left!=0 || b.top!=0 || b.right!=GetSystemMetrics(0) ||
+            b.bottom!=GetSystemMetrics(1) || GetWindowThreadProcessId(h,out id)==0) return 0;
+        return (int)id;
+    }
+    // 0 = virtual display absent, 1 = sole display, 2 = mixed topology.
+    public static int DisplayState() {
+        Snapshot s=Read();
+        if (s.paths.Length==0) throw new InvalidOperationException("No active display");
+        return Find(s)<0 ? 0 : (s.paths.Length==1 ? 1 : 2);
     }
     public static bool Present() { return Find(Read())>=0; }
 
@@ -407,10 +435,79 @@ function Test-VirtualMonitorDevice {
         Where-Object { $_.InstanceId -like 'DISPLAY\LNX0000\*' })
 }
 
+# Capture the foreground window before the desktop changes. Never target a
+# newly focused window on the laptop, even if it belongs to another game.
+function Get-GameCandidate {
+    $sampleTime = [DateTime]::UtcNow
+    $idNow = [QuestAutoMonitor]::ForegroundGameCandidate()
+    if ($idNow -le 0) { return }
+    $proc = Get-Process -Id $idNow -ErrorAction SilentlyContinue
+    if (!$proc -or !$proc.Path -or $proc.MainWindowHandle -eq [IntPtr]::Zero -or
+        $proc.MainWindowHandle -ne [QuestAutoMonitor]::GetForegroundWindow()) { return }
+    [pscustomobject]@{
+        Id = $proc.Id
+        Started = $proc.StartTime
+        Path = $proc.Path
+        Window = $proc.MainWindowHandle
+        Sample = $sampleTime
+    }
+}
+
+function Test-RegisteredGame([string]$Path) {
+    $key = 'HKCU:\System\GameConfigStore\Children'
+    if (!(Test-Path -LiteralPath $key)) { return $false }
+    foreach ($entry in (Get-ChildItem -LiteralPath $key)) {
+        if ($entry.GetValue('MatchedExeFullPath') -eq $Path) { return $true }
+    }
+    return $false
+}
+
+function Request-GameClose($Target) {
+    if (!(Test-RegisteredGame $Target.Path)) {
+        Write-Log 'No matching game registration. Skipping close.'
+        return
+    }
+    $proc = Get-Process -Id $Target.Id -ErrorAction SilentlyContinue
+    if (!$proc -or $proc.StartTime -ne $Target.Started -or $proc.Path -ne $Target.Path -or
+        $proc.MainWindowHandle -ne $Target.Window -or [QuestAutoMonitor]::DisplayState() -ne 0) { return }
+    $sent = $proc.CloseMainWindow()
+    Write-Log ("Game close requested: {0}, accepted={1}" -f $proc.ProcessName,$sent)
+}
+
+function Watch-GameSession {
+    $target = $null
+    $pending = $null
+    while ($true) {
+        $state = [QuestAutoMonitor]::DisplayState()
+        if ($state -ne 0) {
+            if ($pending) {
+                Write-Log 'Virtual display returned. Cancelled close.'
+                if ($state -eq 2) { Write-Log ([QuestAutoMonitor]::Activate()) }
+            }
+            $pending = $null
+            $target = $null
+            if ($state -eq 1) { $target = Get-GameCandidate }
+        } elseif (!$pending) {
+            if (!$target -or ([DateTime]::UtcNow - $target.Sample).TotalSeconds -gt 3) {
+                Write-Log 'Display disconnected without a recent fullscreen game candidate.'
+                return
+            }
+            $pending = [Diagnostics.Stopwatch]::StartNew()
+            Write-Log 'Display disconnected. Waiting 10 seconds before game close.'
+        } elseif ($pending.Elapsed.TotalSeconds -ge 10) {
+            if ($pending.Elapsed.TotalSeconds -lt 13) { Request-GameClose $target }
+            return
+        }
+        Start-Sleep -Milliseconds 1000
+    }
+}
+
 try {
     Add-Type -TypeDefinition $native -Language CSharp
     Register-WmiEvent -Class Win32_DeviceChangeEvent -SourceIdentifier $eventSource | Out-Null
-    Write-Log 'Worker v3 started: event-driven WMI notifications, no idle polling; staged mode selection.'
+    $watchGame = Test-Path -LiteralPath $closeFlag
+    Write-Log "Close game on disconnect: $watchGame"
+    Write-Log 'Worker v4 started: event-driven WMI notifications, no idle polling; staged mode selection.'
 } catch {
     Write-Log ("Worker initialization failed: " + $_.Exception.GetBaseException().Message)
     throw
@@ -448,6 +545,14 @@ try {
                 continue
             }
             if ($handled) {
+                if ($watchGame) {
+                    # A manual switch can leave the PnP device present.
+                    while ((Test-VirtualMonitorDevice) -and ![QuestAutoMonitor]::Present()) {
+                        Start-Sleep -Seconds 2
+                    }
+                    if ([QuestAutoMonitor]::Present()) { Watch-GameSession }
+                    $initialCheck = $true
+                }
                 $lastError = $null
                 continue
             }
@@ -473,7 +578,15 @@ try {
             $lastError = $null
             try { Write-Log ([QuestAutoMonitor]::Activate()) }
             catch { Write-Log ("Switch failed: " + $_.Exception.GetBaseException().Message) }
+            if ($watchGame) {
+                Watch-GameSession
+                $initialCheck = $true
+            }
         } catch {
+            if ($watchGame -and $handled) {
+                Start-Sleep -Seconds 2
+                $initialCheck = $true
+            }
             $message = $_.Exception.GetBaseException().Message
             if ($message -ne $lastError) { Write-Log ("Detection failed: " + $message) }
             $lastError = $message
