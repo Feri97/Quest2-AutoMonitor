@@ -37,6 +37,22 @@ The installer copies the script into your local application data folder, compile
 
 After installation, connect to Virtual Desktop. The display switch can take a few seconds.
 
+## Optional immediate session close
+
+Disconnect Virtual Desktop. Run the downloaded v5 file from Windows PowerShell:
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File ".\Quest2-AutoMonitor.ps1" -CloseSessionApps
+```
+
+This opt-in replaces the v4 game filter. Reinstall without the switch to disable it. Installation starts the scheduled task.
+
+**Save your work first. Even a brief loss of the virtual display triggers close requests.** While connected the script checks the active display paths about every 100 ms. When the virtual path disappears and another display is active, it immediately queues the Windows Close command (WM_SYSCOMMAND / SC_CLOSE) to visible application windows in this Windows session whose processes started between virtual display detection and detected loss. There is no grace period or game classification. This includes newly launched non-game apps. Windows from processes already running when detection began, tool windows, hidden services and shell/streaming components are excluded. A new tab or window in an existing process can stay open.
+
+A manual switch counts. Disconnecting USB while Wi-Fi keeps the virtual monitor active does not. Detection happens after Windows changes display paths, so the script cannot guarantee protection from a game freezing during the switch. Apps may show a prompt, ignore the request, or exit without saving. Elevated apps can reject requests. No game or application is force-killed.
+
+Test with a disposable window opened before connecting and a different application started after connecting. On disconnect only the latter should get a close request. Check monitor.log for the number of queued requests and failures.
+
 ## Status and troubleshooting
 
 Check the log:

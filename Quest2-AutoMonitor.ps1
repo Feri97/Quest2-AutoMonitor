@@ -3,12 +3,13 @@ Quest 2 / Virtual Desktop: automatically select the Linux FHD (LNX0000) monitor.
 Modes: -Install (default), -Worker, -Status, -Uninstall.
 No network calls, third-party tools, driver changes, or persistent display settings.
 The task runs in the logged-in user's interactive session, at limited privileges.
-Version 3: event-driven WMI, windowless launcher, two-stage resolution selection.
+Version 5: event-driven WMI, windowless launcher, two-stage resolution selection.
 #>
 [CmdletBinding()]
 param(
     [ValidateSet('Install','Worker','Status','Uninstall')]
-    [string]$Mode = 'Install'
+    [string]$Mode = 'Install',
+    [switch]$CloseSessionApps
 )
 $ErrorActionPreference = 'Stop'
 $taskName = 'Quest2-VirtualDesktop-AutoMonitor'
@@ -18,6 +19,7 @@ $launcher = Join-Path $folder 'Quest2-AutoMonitor-Launcher.exe'
 $logFile = Join-Path $folder 'monitor.log'
 $eventSource = 'Quest2-VirtualDesktop-MonitorChange'
 $coalesceMilliseconds = 1000
+$closeFlag = Join-Path $folder 'close-session-apps.enabled'
 
 function Write-Log([string]$Message) {
     if ((Test-Path -LiteralPath $logFile) -and (Get-Item -LiteralPath $logFile).Length -gt 524288) {
@@ -28,7 +30,7 @@ function Write-Log([string]$Message) {
 
 if ($Mode -eq 'Status') {
     Get-ScheduledTask -TaskName $taskName -TaskPath '\' -ErrorAction SilentlyContinue |
-        Select-Object TaskName, State
+        Select-Object -Property @('TaskName','State')
     if (Test-Path -LiteralPath $logFile) { Get-Content -LiteralPath $logFile -Tail 30 }
     return
 }
@@ -62,7 +64,7 @@ if ($Mode -in @('Install','Uninstall')) {
     if ($Mode -eq 'Uninstall') {
         if ($existing) { Unregister-ScheduledTask -TaskName $taskName -TaskPath '\' -Confirm:$false }
         # Remove only our known files, not unrelated contents of this folder.
-        foreach ($file in @($installed,$launcher,$logFile,($logFile + '.old'))) {
+        foreach ($file in @($installed,$launcher,$closeFlag,$logFile,($logFile + '.old'))) {
             if (Test-Path -LiteralPath $file) { Remove-Item -LiteralPath $file -Force }
         }
         if ((Test-Path -LiteralPath $folder) -and -not (Get-ChildItem -LiteralPath $folder -Force)) {
@@ -74,6 +76,11 @@ if ($Mode -in @('Install','Uninstall')) {
     New-Item -ItemType Directory -Path $folder -Force | Out-Null
     if ($PSCommandPath -ne $installed) { Copy-Item -LiteralPath $PSCommandPath -Destination $installed -Force }
     $user = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+    if ($CloseSessionApps) {
+        New-Item -Path $closeFlag -ItemType File -Force | Out-Null
+    } elseif (Test-Path -LiteralPath $closeFlag) {
+        Remove-Item -LiteralPath $closeFlag
+    }
     # Compile a tiny GUI-subsystem launcher locally using the Windows PowerShell
     # compiler. CreateNoWindow prevents Windows Terminal from opening a console.
     # The launcher waits for the worker so the scheduled task reflects its lifetime.
@@ -121,7 +128,7 @@ public static class QuestAutoMonitorLauncher {
     Register-ScheduledTask -TaskName $taskName -TaskPath '\' -Action $action -Trigger $trigger `
         -Principal $principal -Settings $settings -Description 'Switch to Quest 2 Virtual Desktop monitor on connection.' -Force | Out-Null
     Start-ScheduledTask -TaskName $taskName -TaskPath '\'
-    Write-Host 'Version 3 (event-driven, windowless) installed and start requested. Check the log after connecting Virtual Desktop.'
+    Write-Host 'Version 5 (event-driven, windowless) installed and start requested. Check the log after connecting Virtual Desktop.'
     Write-Host "Log: $logFile"
     return
 }
@@ -260,7 +267,65 @@ public static class QuestAutoMonitor {
         }
         return found;
     }
-    public static bool Present() { return Find(Read())>=0; }
+    private delegate bool WindowVisitor(IntPtr hwnd, IntPtr data);
+    [DllImport("user32.dll", SetLastError=true)]
+    private static extern bool EnumWindows(WindowVisitor visitor, IntPtr data);
+    [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr hwnd);
+    [DllImport("user32.dll")] private static extern IntPtr GetWindow(IntPtr hwnd, uint command);
+    [DllImport("user32.dll", EntryPoint="GetWindowLongW", ExactSpelling=true)]
+    private static extern int WindowStyle(IntPtr hwnd, int index);
+    [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint id);
+    [DllImport("user32.dll", EntryPoint="PostMessageW", ExactSpelling=true)]
+    private static extern bool PostClose(IntPtr hwnd, uint msg, IntPtr command, IntPtr data);
+
+    private static bool Eligible(string name, DateTime born, DateTime start, DateTime end) {
+        if (born < start || born >= end) return false;
+        switch (name.ToLowerInvariant()) {
+            case "explorer": case "shellexperiencehost": case "startmenuexperiencehost":
+            case "searchhost": case "textinputhost": case "systemsettingsbroker":
+            case "lockapp": case "dwm": case "sihost": case "applicationframehost":
+            case "virtualdesktop.streamer": case "virtualdesktop.service":
+            case "quest2-automonitor-launcher": return false;
+        }
+        return true;
+    }
+
+    public static string CloseSessionWindows(DateTime start, DateTime end) {
+        int sent=0, failed=0;
+        using (var self=System.Diagnostics.Process.GetCurrentProcess()) {
+            int session=self.SessionId, worker=self.Id;
+            // Windows enumerates in Z order. Queue requests asynchronously so a
+            // hung game or save prompt cannot block the next application.
+            bool ok=EnumWindows(delegate(IntPtr h, IntPtr unused) {
+                try {
+                    const int toolWindow=0x80, appWindow=0x40000;
+                    int style=WindowStyle(h,-20);
+                    if (!IsWindowVisible(h) || (style & toolWindow)!=0 ||
+                        (GetWindow(h,4)!=IntPtr.Zero && (style & appWindow)==0)) return true;
+                    uint id, current;
+                    if (GetWindowThreadProcessId(h,out id)==0 || id==worker) return true;
+                    using (var p=System.Diagnostics.Process.GetProcessById((int)id)) {
+                        if (p.SessionId!=session || !Eligible(p.ProcessName,p.StartTime.ToUniversalTime(),start,end))
+                            return true;
+                        if (p.HasExited || GetWindowThreadProcessId(h,out current)==0 || current!=id)
+                            return true;
+                        // WM_SYSCOMMAND / SC_CLOSE, equivalent to the window close command.
+                        if (PostClose(h,0x0112,new IntPtr(0xF060),IntPtr.Zero)) sent++;
+                        else failed++;
+                    }
+                } catch (Exception) { failed++; }
+                return true;
+            },IntPtr.Zero);
+            if (!ok) throw new Win32Exception(Marshal.GetLastWin32Error());
+        }
+        return "Session close requests queued="+sent+", unavailable or failed="+failed;
+    }
+
+    public static bool Present() {
+        Snapshot snapshot=Read();
+        if (snapshot.paths.Length==0) throw new InvalidOperationException("No active display yet.");
+        return Find(snapshot)>=0;
+    }
 
     private static uint SourceIndex(Path p) {
         return (p.flags & VirtualMode)!=0 ? p.source.modeIndex >> 16 : p.source.modeIndex;
@@ -407,10 +472,34 @@ function Test-VirtualMonitorDevice {
         Where-Object { $_.InstanceId -like 'DISPLAY\LNX0000\*' })
 }
 
+function Watch-AppSession([DateTime]$Started) {
+    $reported = $false
+    while ($true) {
+        try {
+            $activeNow = [QuestAutoMonitor]::Present()
+            $reported = $false
+        } catch {
+            # A failed display query is not evidence of a disconnection.
+            if (!$reported) { Write-Log 'Display query failed. Retrying.' }
+            $reported = $true
+            Start-Sleep -Milliseconds 100
+            continue
+        }
+        if (!$activeNow) {
+            $ended = [DateTime]::UtcNow
+            Write-Log ([QuestAutoMonitor]::CloseSessionWindows($Started,$ended))
+            return
+        }
+        Start-Sleep -Milliseconds 100
+    }
+}
+
 try {
     Add-Type -TypeDefinition $native -Language CSharp
     Register-WmiEvent -Class Win32_DeviceChangeEvent -SourceIdentifier $eventSource | Out-Null
-    Write-Log 'Worker v3 started: event-driven WMI notifications, no idle polling; staged mode selection.'
+    $watchApps = Test-Path -LiteralPath $closeFlag
+    Write-Log "Close session apps on disconnect: $watchApps"
+    Write-Log 'Worker v5 started: event-driven WMI notifications, no idle polling; staged mode selection.'
 } catch {
     Write-Log ("Worker initialization failed: " + $_.Exception.GetBaseException().Message)
     throw
@@ -448,6 +537,14 @@ try {
                 continue
             }
             if ($handled) {
+                if ($watchApps) {
+                    # A manual switch can leave the PnP device present.
+                    while ((Test-VirtualMonitorDevice) -and ![QuestAutoMonitor]::Present()) {
+                        Start-Sleep -Seconds 2
+                    }
+                    if ([QuestAutoMonitor]::Present()) { Watch-AppSession -Started ([DateTime]::UtcNow) }
+                    $initialCheck = $true
+                }
                 $lastError = $null
                 continue
             }
@@ -469,11 +566,20 @@ try {
             }
             # Do not keep changing the user's settings in an existing session.
             # One activation attempt per observed PnP connection.
+            $startedUtc = [DateTime]::UtcNow
             $handled = $true
             $lastError = $null
             try { Write-Log ([QuestAutoMonitor]::Activate()) }
             catch { Write-Log ("Switch failed: " + $_.Exception.GetBaseException().Message) }
+            if ($watchApps) {
+                Watch-AppSession -Started $startedUtc
+                $initialCheck = $true
+            }
         } catch {
+            if ($watchApps -and $handled) {
+                Start-Sleep -Seconds 2
+                $initialCheck = $true
+            }
             $message = $_.Exception.GetBaseException().Message
             if ($message -ne $lastError) { Write-Log ("Detection failed: " + $message) }
             $lastError = $message
